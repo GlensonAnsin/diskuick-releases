@@ -1,0 +1,108 @@
+name: build
+
+# Builds Diskuick from the private source repository and publishes the installer here.
+# This repository is public, so the minutes are free, and so are the logs: they are kept short on purpose
+# (no test output, no tracebacks). For details of a failure, build on your own PC (build.ps1).
+# Runs only when started by hand: Actions tab, Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.6.3 (must match VERSION in version.py)"
+        required: true
+      notes:
+        description: "Release notes (only used if the release does not exist yet)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Publish as a pre-release. It does not count as the latest version, so installed apps are not offered it. Use it to test a build."
+        type: boolean
+        default: false
+      run_tests:
+        description: "Run the unit tests before building"
+        type: boolean
+        default: true
+      source_ref:
+        description: "Branch or tag of the private source to build"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: GlensonAnsin/diskuick
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the tag matches the app version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          ver=$(python -c "from version import VERSION; print(VERSION)")
+          if [ "$TAG" != "v$ver" ]; then
+            echo "Tag $TAG does not match the app version v$ver. Change one of them."
+            exit 1
+          fi
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          if (-not (Test-Path $iscc)) { Write-Error "Inno Setup is not installed."; exit 1 }
+
+      - name: Build
+        shell: pwsh
+        env:
+          RUN_TESTS: ${{ inputs.run_tests }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "build.log"
+          $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1")
+          if ($env:RUN_TESTS -ne "true") { $args += "-SkipTests" }
+          & powershell @args *> $log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Build failed. Headlines only (the log is public):"
+            Select-String -Path $log -Pattern '^(ERROR|FAIL|Tests failed|.*hash mismatch|.*PyInstaller failed)' | Select-Object -First 30 | ForEach-Object { $_.Line }
+            exit 1
+          }
+          Write-Host "Build finished."
+
+      - name: Check the files are there
+        shell: bash
+        run: |
+          for f in "dist/Diskuick-Setup-$VERSION.exe" "dist/Diskuick-Setup-$VERSION.exe.sha256" "dist/Diskuick-portable-$VERSION.zip"; do
+            [ -f "$f" ] || { echo "Missing $f"; exit 1; }
+          done
+
+      - name: Create the release and attach the files
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          NOTES: ${{ inputs.notes }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          flag=""
+          [ "$PRERELEASE" = "true" ] && flag="--prerelease"
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "Diskuick $VERSION" --notes "$NOTES" $flag
+          gh release upload "$TAG" --clobber \
+            "dist/Diskuick-Setup-$VERSION.exe" \
+            "dist/Diskuick-Setup-$VERSION.exe.sha256" \
+            "dist/Diskuick-portable-$VERSION.zip"
